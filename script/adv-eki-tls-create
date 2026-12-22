@@ -9,7 +9,6 @@ EKI=
 PASSPHRASE=
 DH_LEN=1024
 CERT_DAYS=1024
-CSR_EC=
 SANS=()
 PKS=
 
@@ -18,7 +17,10 @@ usage()
 cat << EOF
 usage $0 options
 
-This script creates the PEM key-pair and diffi-hellman needed by the EKI device server to operate TLS mode
+This script creates the PEM key-pair and diffi-hellman needed by the
+EKI device server to operate TLS mode.
+The key algorithm is ML-DSA-87, a post-quantum signature key
+(FIPS 204; requires OpenSSL >= 3.5).
 
 OPTIONS:
 	-h	Show this message
@@ -26,7 +28,9 @@ OPTIONS:
 	-k	RootCA private key(default:$ROOTCA_PRIV)
 	-p	RootCA public key(default:$ROOTCA_PUB)
 	-s	RootCA serial(default:$ROOTCA_SERIAL)
-	-e	Encyption Pass-Phrase(Password) for the PEM output
+	-e	Pass-Phrase(Password) for the PEM output. Encrypts the
+	    ML-DSA-87 private key (PKCS#8, AES-256-CBC) and protects
+	    the PKCS#12 export.
 	-d	Certification validation period(in days; default:$CERT_DAYS)
 	-L	DH length(default:$DH_LEN)
 	-N	add SAN for HTTPS
@@ -49,7 +53,7 @@ cat << EOF > ${CONFIG_FILE}
 [ req ]
 distinguished_name = req_distinguished_name
 req_extensions     = req_ext
-prompt             = yes
+prompt             = no
 
 [ req_distinguished_name ]
 C  = Country
@@ -90,7 +94,7 @@ done
 cat << EOF > ${EXT_FILE}
 authorityKeyIdentifier=keyid,issuer
 basicConstraints=CA:FALSE
-keyUsage = digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment
+keyUsage = digitalSignature, nonRepudiation
 extendedKeyUsage = serverAuth
 subjectAltName = @alt_names
 
@@ -154,30 +158,37 @@ else
 	exit 1
 fi
 
+#check ML-DSA-87 is supported by this OpenSSL
+if ! openssl genpkey -algorithm ML-DSA-87 >/dev/null 2>&1
+then
+	echo "ML-DSA-87 not available: this key algorithm needs OpenSSL >= 3.5."
+	exit 1
+fi
+
 #create DH
 $(openssl dhparam -out $DH_FILENAME $DH_LEN)
 
-#create private key
-$(openssl ecparam -name prime256v1 -out s_prime256v1.pem)
+#create private key (ML-DSA-87)
 if [[ -z "$PASSPHRASE" ]]
 then
-$(openssl ecparam -in s_prime256v1.pem -genkey -noout -out $PRIV_KEY)
+$(openssl genpkey -algorithm ML-DSA-87 -out $PRIV_KEY)
 else
-#echo "passphrase = $PASSPHRASE."
-$(openssl ecparam -in s_prime256v1.pem -genkey |openssl ec -passout pass:"$PASSPHRASE" -out $PRIV_KEY -aes256)
+#OpenSSL 3.5+ can export ML-DSA keys encrypted (PKCS#8 EncryptedPrivateKeyInfo)
+$(openssl genpkey -algorithm ML-DSA-87 -aes-256-cbc -pass pass:"$PASSPHRASE" -out $PRIV_KEY)
 fi
 
 #create CSR
-$(openssl ecparam -name prime256v1 -genkey -out servercsr.pem)
+#NOTE: -subj is given explicitly so the CSR subject is fixed and the script
+#      works non-interactively; the -config path also supplies the SAN.
 if [ ${#SANS[@]} -eq 0 ]
 then
-$(openssl req -new -key servercsr.pem -out $CSR)
+$(openssl req -new -key $PRIV_KEY -passin pass:"${PASSPHRASE:-}" -out $CSR -subj "/C=US/ST=NY/L=none/O=advantech/OU=RD/CN=none")
 else
-$(openssl req -new -key servercsr.pem -out $CSR -config $CONFIG_FILE)
+$(openssl req -new -key $PRIV_KEY -passin pass:"${PASSPHRASE:-}" -out $CSR -config $CONFIG_FILE -subj "/C=US/ST=NY/L=none/O=advantech/OU=RD/CN=none")
 fi
 
 #create unsigned pub key
-$(openssl ec -in $PRIV_KEY -passin pass:"$PASSPHRASE" -pubout -out $UNSIGNED_PUB)
+$(openssl pkey -in $PRIV_KEY -passin pass:"${PASSPHRASE:-}" -pubout -out $UNSIGNED_PUB)
 #sign public key
 if [ ${#SANS[@]} -eq 0 ]
 then
@@ -190,7 +201,7 @@ fi
 $(cat $PUB_KEY  $PRIV_KEY> $KEYPAIR)
 }
 
-while getopts “hn:k:p:s:e:L:d:N:P” OPTION
+while getopts "hn:k:p:s:e:L:d:NP" OPTION
 do
 	case $OPTION in
 		h)
@@ -246,14 +257,23 @@ if [[ -n $PKS ]]
 then
 echo ""
 echo "----------------- creating PKCS12 -----------------"
-$(openssl pkcs12 -export -inkey ${EKI}.pem -in ${EKI}.pem -out ${EKI}.p12)
+# The p12 MAC/bags are protected with the same passphrase as the key.
+# (With no -e given, the p12 has an empty password, as before.)
+$(openssl pkcs12 -export -inkey $PRIV_KEY -passin pass:"${PASSPHRASE:-}" -in $PUB_KEY -out ${EKI}.p12 -password pass:"${PASSPHRASE:-}")
 fi
 
 echo ""
 echo "---"
 echo "Copy the following files to the corresponding EKI device server"
 echo ""
-echo "* key-pair(pub/priv): $KEYPAIR "
+echo "* key-pair(pub/priv, ML-DSA-87): $KEYPAIR"
+if [[ -n $PKS ]]; then
+if [[ -z $PASSPHRASE ]]; then
+echo "* pkcs12 (no password): ${EKI}.p12"
+else
+echo "* pkcs12 (password-protected, same password as the key): ${EKI}.p12"
+fi
+fi
 echo "* diffi-hellman: $DH_FILENAME"
 echo "* rootCA: $ROOTCA_PUB"
 echo ""

@@ -3,22 +3,31 @@ include ../Config.mk
 
 all: keys
 
-keys: vcom.pem 
+keys: vcom.pem
+
+# Key generation.
+#
+# Both the rootCA and the vcom key are ML-DSA-87 post-quantum keys
+# (FIPS 204); requires OpenSSL >= 3.5.
+#
+# The PQC key-exchange group (e.g. X25519MLKEM768 / SecP384r1MLKEM1024)
+# is negotiated at runtime by the daemon's TLS stack; no persistent
+# key material for it is generated here.
 
 rootCA.key:
-	openssl ecparam -name prime256v1 -genkey -out $@
+	openssl genpkey -algorithm ML-DSA-87 -out $@
+
 rootCA.pem: rootCA.key
-	openssl req -x509 -new -nodes -key $^ -sha256 -days $(CA_DAYS) -out $@ -config ./rootca.conf -addext "basicConstraints=critical,CA:true" -addext "keyUsage=critical,keyCertSign,cRLSign"
+	openssl req -x509 -new -nodes -key $^ -days $(CA_DAYS) -out $@ -config ./rootca.conf -addext "basicConstraints=critical,CA:true" -addext "keyUsage=critical,keyCertSign,cRLSign"
 
 vcom.key:
-	openssl ecparam -name prime256v1 -out c_prime256v1.pem
-	openssl ecparam -in c_prime256v1.pem -genkey -noout -out $@
-vcom_pub.pem: vcom.key
-	openssl ec -in $^ -pubout -out $@
+	openssl genpkey -algorithm ML-DSA-87 -out $@
 
-vcom.csr: 
-	openssl ecparam -name prime256v1 -genkey -out vcomec.pem
-	openssl req -new -key vcomec.pem -out vcom.csr -config ./vcom.conf
+vcom_pub.pem: vcom.key
+	openssl pkey -in $^ -pubout -out $@
+
+vcom.csr: vcom_pub.pem vcom.conf
+	openssl req -new -key vcom.key -out $@ -config ./vcom.conf
 
 vcom_cert.pem: vcom_pub.pem vcom.csr rootCA.key rootCA.pem
 	openssl x509 -req -in vcom.csr -days $(CERT_DAYS) -CAkey ./rootCA.key -CA ./rootCA.pem -force_pubkey vcom_pub.pem -out $@ -CAcreateserial
@@ -32,5 +41,3 @@ clean:
 	rm -f *.key
 	rm -f *.srl
 	rm -f .srl
-
-
